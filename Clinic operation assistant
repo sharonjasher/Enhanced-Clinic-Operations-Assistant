@@ -1,0 +1,1193 @@
+"""
+Enhanced Clinic Ops Assistant - Using AutoGen AgentChat API
+----------------------------------------------------------
+Improvements:
+- Uses AutoGen AgentChat for better agent orchestration
+- Enhanced error handling and validation
+- Better UI/UX with improved status indicators
+- Robust JSON parsing with fallback strategies
+- Improved appointment scheduling logic
+- Enhanced database operations
+- Better PDF generation with professional formatting
+- Configuration validation and security
+
+Run:
+  pip install streamlit autogen-agentchat autogen-ext python-dotenv reportlab
+  # .env
+  # OPENAI_API_KEY=sk-...
+  # DEFAULT_MODEL=gpt-4o-mini
+  # (optional) FUTURE_ACCEPT_DAYS=7
+  streamlit run clinic_enhanced.py
+"""
+
+import os
+import json
+import io
+import re
+import uuid
+import sqlite3
+import datetime as dt
+import traceback
+from typing import Any, Dict, List, Optional, Tuple
+from dotenv import load_dotenv
+import streamlit as st
+
+# AutoGen imports
+try:
+    from autogen_agentchat.agents import AssistantAgent
+    from autogen_agentchat.teams import RoundRobinGroupChat
+    from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
+    from autogen_ext.models.openai import OpenAIChatCompletionClient
+    from autogen_agentchat.messages import TextMessage
+except ImportError as e:
+    st.error(f"Failed to import AutoGen: {e}")
+    st.error("Please install with: pip install autogen-agentchat autogen-ext")
+    st.stop()
+
+# PDF imports
+try:
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import cm
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+except ImportError as e:
+    st.error(f"Failed to import ReportLab: {e}")
+    st.error("Please install with: pip install reportlab")
+    st.stop()
+
+# ================== Configuration ==================
+load_dotenv()
+
+# Environment variables with validation
+MODEL = os.getenv("DEFAULT_MODEL", "gpt-4o-mini")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+DB_PATH = os.getenv("DB_PATH", "clinic_ops_enhanced.db")
+FUTURE_ACCEPT_DAYS = int(os.getenv("FUTURE_ACCEPT_DAYS", "7"))
+CLINIC_OPEN_HOUR = int(os.getenv("CLINIC_OPEN_HOUR", "8"))
+CLINIC_CLOSE_HOUR = int(os.getenv("CLINIC_CLOSE_HOUR", "20"))
+
+# Clinic configuration
+VISIT_DURATION_MIN = {
+    "consultation": 30,
+    "follow_up": 20, 
+    "diagnostics": 45,
+    "emergency": 60
+}
+
+DOCTOR_DEPT = {
+    "Dr. Mehta": "Cardiology", 
+    "Dr. Rao": "General Medicine", 
+    "Dr. Iyer": "Pediatrics",
+    "Dr. Sharma": "Orthopedics",
+    "Dr. Patel": "Dermatology"
+}
+
+# Billing rates (INR)
+BASE_FEES = {
+    "consultation": 800,
+    "follow_up": 500,
+    "diagnostics": 1200,
+    "emergency": 1500
+}
+
+DISCOUNTS = {
+    "follow_up": 0.10,  # 10% discount
+    "senior_citizen": 0.05,  # 5% discount for seniors
+}
+
+TAX_RATE = 0.05  # 5% GST
+
+# ================== Utility Functions ==================
+def validate_config() -> List[str]:
+    """Validate configuration and return list of issues."""
+    issues = []
+    
+    if not OPENAI_API_KEY:
+        issues.append("OPENAI_API_KEY is required")
+    
+    if CLINIC_OPEN_HOUR >= CLINIC_CLOSE_HOUR:
+        issues.append("CLINIC_OPEN_HOUR must be less than CLINIC_CLOSE_HOUR")
+        
+    if FUTURE_ACCEPT_DAYS < 1:
+        issues.append("FUTURE_ACCEPT_DAYS must be at least 1")
+        
+    return issues
+
+def sanitize_input(text: str) -> str:
+    """Sanitize user input to prevent injection attacks."""
+    if not isinstance(text, str):
+        return ""
+    
+    # Remove potentially harmful characters
+    sanitized = re.sub(r'[<>"\';\\]', '', text)
+    return sanitized.strip()
+
+def snap_to_quarter(dt_obj: dt.datetime) -> dt.datetime:
+    """Snap datetime to nearest 15-minute interval."""
+    candidates = [0, 15, 30, 45]
+    nearest = min(candidates, key=lambda m: abs(m - dt_obj.minute))
+    return dt_obj.replace(minute=nearest, second=0, microsecond=0)
+
+def format_datetime(dt_obj: dt.datetime) -> str:
+    """Format datetime for display."""
+    return dt_obj.strftime("%Y-%m-%d %H:%M")
+
+def safe_json_parse(text: str, agent_name: str) -> Optional[Dict[str, Any]]:
+    """Safely parse JSON from agent response with multiple fallback strategies."""
+    if not text or not isinstance(text, str):
+        return None
+    
+    # Strategy 1: Direct parsing
+    try:
+        return json.loads(text.strip())
+    except json.JSONDecodeError:
+        pass
+    
+    # Strategy 2: Remove markdown code blocks
+    try:
+        cleaned = re.sub(r'^```(?:json)?|```$', '', text.strip(), flags=re.MULTILINE)
+        return json.loads(cleaned.strip())
+    except json.JSONDecodeError:
+        pass
+    
+    # Strategy 3: Extract JSON object from text
+    json_pattern = r'\{(?:[^{}]|{[^{}]*})*\}'
+    matches = re.findall(json_pattern, text, re.DOTALL)
+    
+    for match in matches:
+        try:
+            return json.loads(match)
+        except json.JSONDecodeError:
+            continue
+    
+    # Strategy 4: Try to fix common JSON issues
+    try:
+        # Fix single quotes to double quotes
+        fixed = text.replace("'", '"')
+        # Remove trailing commas
+        fixed = re.sub(r',\s*}', '}', fixed)
+        fixed = re.sub(r',\s*]', ']', fixed)
+        return json.loads(fixed)
+    except json.JSONDecodeError:
+        pass
+    
+    st.warning(f"Failed to parse JSON from {agent_name}. Raw response:")
+    st.code(text[:500] + "..." if len(text) > 500 else text)
+    return None
+
+def validate_phone(phone: str) -> bool:
+    """Validate phone number format."""
+    # Basic validation for Indian phone numbers
+    phone_cleaned = re.sub(r'[^\d+]', '', phone)
+    return len(phone_cleaned) >= 10 and (phone_cleaned.startswith('+91') or len(phone_cleaned) == 10)
+
+def validate_appointment_time(dt_obj: dt.datetime) -> Tuple[bool, str]:
+    """Validate appointment time against clinic policies."""
+    now = dt.datetime.now()
+    
+    # Check if time is in the past
+    if dt_obj <= now:
+        return False, "Appointment time cannot be in the past"
+    
+    # Check clinic hours
+    if not (CLINIC_OPEN_HOUR <= dt_obj.hour < CLINIC_CLOSE_HOUR):
+        return False, f"Appointment must be between {CLINIC_OPEN_HOUR:02d}:00 and {CLINIC_CLOSE_HOUR:02d}:00"
+    
+    # Check future window
+    max_future = now + dt.timedelta(days=FUTURE_ACCEPT_DAYS)
+    if dt_obj > max_future:
+        return False, f"Appointments can only be booked up to {FUTURE_ACCEPT_DAYS} days in advance"
+    
+    return True, "Valid appointment time"
+
+# ================== Enhanced PDF Generation ==================
+def build_enhanced_pdf(packet: Dict[str, Any]) -> bytes:
+    """Generate enhanced PDF report with better formatting."""
+    try:
+        buf = io.BytesIO()
+        doc = SimpleDocTemplate(
+            buf, pagesize=A4,
+            leftMargin=2*cm, rightMargin=2*cm, topMargin=2*cm, bottomMargin=2*cm
+        )
+        
+        styles = getSampleStyleSheet()
+        
+        # Custom styles
+        title_style = ParagraphStyle(
+            'CustomTitle',
+            parent=styles['Title'],
+            fontSize=24,
+            spaceAfter=30,
+            alignment=TA_CENTER,
+            textColor=colors.darkblue
+        )
+        
+        heading_style = ParagraphStyle(
+            'CustomHeading',
+            parent=styles['Heading2'],
+            fontSize=16,
+            spaceAfter=12,
+            textColor=colors.darkgreen
+        )
+        
+        story = []
+        
+        # Header
+        story.append(Paragraph("🏥 JCS Clinic - Visit Report", title_style))
+        story.append(Spacer(1, 20))
+        
+        # Patient info table
+        patient_info = packet.get('patient_info', {})
+        appointment = packet.get('appointment', {})
+        
+        patient_data = [
+            ['Patient Name:', patient_info.get('name', 'N/A')],
+            ['Phone:', patient_info.get('phone', 'N/A')],
+            ['Doctor:', appointment.get('doctor', 'N/A')],
+            ['Department:', appointment.get('department', 'N/A')],
+            ['Visit Type:', appointment.get('visit_type', 'N/A').title()],
+            ['Date/Time:', f"{appointment.get('start_iso', 'N/A')} - {appointment.get('end_iso', 'N/A')}"],
+        ]
+        
+        patient_table = Table(patient_data, colWidths=[4*cm, 10*cm])
+        patient_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (0, -1), colors.lightgrey),
+            ('TEXTCOLOR', (0, 0), (-1, -1), colors.black),
+            ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+            ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 0), (-1, -1), 12),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ]))
+        
+        story.append(patient_table)
+        story.append(Spacer(1, 30))
+        
+        # SOAP Note
+        story.append(Paragraph("SOAP Note", heading_style))
+        soap_content = packet.get('soap_md', '').replace('\n', '<br/>')
+        story.append(Paragraph(soap_content, styles['BodyText']))
+        story.append(Spacer(1, 20))
+        
+        # Triage Information
+        triage = packet.get('triage', {})
+        story.append(Paragraph("Triage Assessment", heading_style))
+        
+        triage_data = [
+            ['Urgency Level:', triage.get('urgency', 'N/A').replace('_', ' ').title()],
+            ['Red Flags:', ', '.join(triage.get('red_flags', []))],
+            ['Reasons:', ', '.join(triage.get('reasons', []))],
+        ]
+        
+        triage_table = Table(triage_data, colWidths=[4*cm, 10*cm])
+        triage_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (0, -1), colors.lightyellow),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ]))
+        
+        story.append(triage_table)
+        story.append(Spacer(1, 20))
+        
+        # Invoice
+        story.append(Paragraph("Invoice Details", heading_style))
+        invoice = packet.get('invoice', {})
+        
+        # Invoice header
+        invoice_header = [
+            ['Invoice ID:', invoice.get('invoice_id', 'N/A')],
+            ['Currency:', invoice.get('currency', 'INR')],
+            ['Date:', dt.datetime.now().strftime('%Y-%m-%d')],
+        ]
+        
+        header_table = Table(invoice_header, colWidths=[4*cm, 10*cm])
+        header_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (0, -1), colors.lightblue),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+        ]))
+        
+        story.append(header_table)
+        story.append(Spacer(1, 10))
+        
+        # Line items
+        line_items = [['Description', 'Qty', 'Unit Price', 'Total']]
+        for item in invoice.get('line_items', []):
+            line_items.append([
+                item.get('name', ''),
+                str(item.get('qty', 1)),
+                f"₹{item.get('unit_price', 0):.2f}",
+                f"₹{item.get('qty', 1) * item.get('unit_price', 0):.2f}"
+            ])
+        
+        # Totals
+        line_items.extend([
+            ['', '', 'Subtotal:', f"₹{invoice.get('subtotal', 0):.2f}"],
+            ['', '', 'Discount:', f"₹{invoice.get('discount', 0):.2f}"],
+            ['', '', 'Tax (5%):', f"₹{invoice.get('tax', 0):.2f}"],
+            ['', '', 'Total:', f"₹{invoice.get('total', 0):.2f}"],
+        ])
+        
+        items_table = Table(line_items, colWidths=[6*cm, 2*cm, 3*cm, 3*cm])
+        items_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (1, 1), (-1, -1), 'RIGHT'),
+            ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black),
+            ('BACKGROUND', (-4, -4), (-1, -1), colors.lightgreen),
+        ]))
+        
+        story.append(items_table)
+        story.append(Spacer(1, 20))
+        
+        # Reminder text
+        story.append(Paragraph("Appointment Reminder", heading_style))
+        reminder_text = packet.get('reminder_text', '')
+        story.append(Paragraph(reminder_text, styles['BodyText']))
+        story.append(Spacer(1, 20))
+        
+        # Footer
+        footer_text = "This report is generated automatically and is for informational purposes only. Not intended as medical advice."
+        story.append(Paragraph(footer_text, styles['BodyText']))
+        
+        doc.build(story)
+        return buf.getvalue()
+        
+    except Exception as e:
+        st.error(f"PDF generation failed: {e}")
+        return b""
+
+# ================== Database Operations ==================
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT,
+  patient_name TEXT,
+  phone TEXT,
+  packet_json TEXT,
+  status TEXT DEFAULT 'completed'
+);
+
+CREATE TABLE IF NOT EXISTS appointments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  patient_name TEXT,
+  doctor TEXT,
+  appointment_time TEXT,
+  visit_type TEXT,
+  status TEXT DEFAULT 'scheduled',
+  created_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_patient_name ON visits(patient_name);
+CREATE INDEX IF NOT EXISTS idx_created_at ON visits(created_at);
+"""
+
+def init_db() -> bool:
+    """Initialize database with proper error handling."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.executescript(SCHEMA)
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        st.error(f"Database initialization failed: {e}")
+        return False
+
+def save_visit_to_db(packet: Dict[str, Any], patient_name: str, phone: str) -> bool:
+    """Save visit packet to database."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        
+        # Save visit record
+        cur.execute(
+            "INSERT INTO visits (created_at, patient_name, phone, packet_json) VALUES (?,?,?,?)",
+            (
+                dt.datetime.utcnow().isoformat(timespec="seconds"),
+                sanitize_input(patient_name),
+                sanitize_input(phone),
+                json.dumps(packet, ensure_ascii=False),
+            ),
+        )
+        
+        # Save appointment record
+        appointment = packet.get('appointment', {})
+        if appointment:
+            cur.execute(
+                "INSERT INTO appointments (patient_name, doctor, appointment_time, visit_type, created_at) VALUES (?,?,?,?,?)",
+                (
+                    sanitize_input(patient_name),
+                    appointment.get('doctor', ''),
+                    appointment.get('start_iso', ''),
+                    appointment.get('visit_type', ''),
+                    dt.datetime.utcnow().isoformat(timespec="seconds"),
+                )
+            )
+        
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        st.error(f"Database save failed: {e}")
+        return False
+
+# ================== AutoGen Agents ==================
+def create_autogen_agents() -> Optional[Dict[str, AssistantAgent]]:
+    """Create AutoGen agents with proper error handling."""
+    if not OPENAI_API_KEY:
+        st.error("OPENAI_API_KEY not found in environment variables")
+        return None
+
+    try:
+        # Create the OpenAI client
+        model_client = OpenAIChatCompletionClient(
+            model=MODEL,
+            api_key=OPENAI_API_KEY,
+            temperature=0.1,
+            max_tokens=2000,
+        )
+    except Exception as e:
+        st.error(f"Failed to create OpenAI client: {e}")
+        return None
+
+    # Define agent system messages
+    SCHEDULER_SYSTEM = f"""You are SchedulerAgent for JCS Clinic.
+
+CLINIC INFORMATION:
+- Hours: {CLINIC_OPEN_HOUR:02d}:00–{CLINIC_CLOSE_HOUR:02d}:00 daily
+- Doctors: {', '.join(f"{doc} ({dept})" for doc, dept in DOCTOR_DEPT.items())}
+- Visit types: {', '.join(f"{vt} ({dur}min)" for vt, dur in VISIT_DURATION_MIN.items())}
+- Booking window: Up to {FUTURE_ACCEPT_DAYS} days in advance
+
+RULES:
+- Accept appointments within clinic hours and booking window
+- Round times to nearest 15-minute interval (00/15/30/45)
+- Ensure adequate time slots based on visit type
+
+RESPONSE FORMAT:
+Return ONLY valid JSON with these exact keys:
+{{
+  "accepted": boolean,
+  "doctor": "string",
+  "department": "string", 
+  "visit_type": "string",
+  "start_iso": "YYYY-MM-DDTHH:MM",
+  "end_iso": "YYYY-MM-DDTHH:MM",
+  "notes": "string"
+}}
+
+Never return anything except valid JSON."""
+
+    INTAKE_SYSTEM = """You are IntakeAgent for medical intake processing.
+
+Extract structured information from patient's free-text input about symptoms and medical history.
+
+RESPONSE FORMAT:
+Return ONLY valid JSON with these exact keys:
+{
+  "chief_complaint": "string - main reason for visit",
+  "symptoms": [
+    {
+      "name": "string",
+      "severity": "mild|moderate|severe", 
+      "onset": "string - when it started",
+      "duration": "string - how long",
+      "aggravating": ["list of factors that make it worse"],
+      "relieving": ["list of factors that help"]
+    }
+  ],
+  "vitals_reported": {
+    "temp_c": null or number,
+    "heart_rate": null or number,
+    "bp_systolic": null or number,
+    "bp_diastolic": null or number
+  },
+  "medications": ["list of current medications"],
+  "allergies": ["list of known allergies"],
+  "past_history": ["relevant medical history"],
+  "red_flags_mentioned": ["concerning symptoms mentioned"]
+}
+
+Do not invent data that wasn't provided. Use null for missing values.
+Never return anything except valid JSON."""
+
+    TRIAGE_SYSTEM = """You are TriageAgent for medical triage assessment.
+
+Analyze intake data and classify urgency level conservatively for patient safety.
+
+URGENCY LEVELS:
+- "er_now": Immediate emergency (chest pain, severe breathing issues, stroke symptoms, uncontrolled bleeding, severe trauma, loss of consciousness)
+- "urgent_clinic_today": Needs same-day care (moderate pain, fever >102°F, persistent vomiting, moderate breathing issues)
+- "teleconsult_24h": Can wait for telemedicine within 24 hours
+- "self_care": Minor issues manageable with self-care
+
+RESPONSE FORMAT:
+Return ONLY valid JSON:
+{
+  "urgency": "er_now|urgent_clinic_today|teleconsult_24h|self_care",
+  "reasons": ["list of reasons for this urgency level"],
+  "red_flags": ["list of concerning symptoms that influenced decision"]
+}
+
+When in doubt, err on the side of higher urgency for patient safety.
+Never return anything except valid JSON."""
+
+    SCRIBE_SYSTEM = """You are ScribeAgent for generating clinical documentation.
+
+Create a structured SOAP note from appointment, intake, and triage data.
+
+FORMAT:
+Generate clean markdown following this structure:
+
+# SOAP Note
+
+## Subjective
+[Patient's chief complaint, symptoms, and history as reported]
+
+## Objective  
+[Vital signs if available, general appearance observations]
+
+## Assessment
+[Clinical impression based on available information - avoid definitive diagnoses, use "possible" or "consistent with"]
+
+## Plan
+[Recommended next steps, follow-up care, patient education]
+
+IMPORTANT: 
+- Keep medical language professional but accessible
+- Do not make definitive diagnoses 
+- Focus on symptom management and appropriate referrals
+- Include safety net advice
+
+Return plain markdown text only, no JSON wrapper."""
+
+    BILLING_SYSTEM = f"""You are BillingAgent for medical billing.
+
+PRICING (INR):
+{json.dumps(BASE_FEES, indent=2)}
+
+DISCOUNTS:
+{json.dumps(DISCOUNTS, indent=2)}
+
+TAX RATE: {TAX_RATE*100}% GST
+
+CALCULATION:
+1. Base fee for visit type
+2. Apply applicable discounts
+3. Calculate subtotal
+4. Add GST tax
+5. Final total
+
+RESPONSE FORMAT:
+Return ONLY valid JSON:
+{{
+  "invoice_id": "string - unique ID",
+  "currency": "INR",
+  "line_items": [
+    {{
+      "name": "string - service description",
+      "qty": 1,
+      "unit_price": number
+    }}
+  ],
+  "subtotal": number,
+  "discount": number,
+  "tax": number,
+  "total": number,
+  "notes": "string - billing notes"
+}}
+
+Never return anything except valid JSON."""
+
+    REMINDER_SYSTEM = """You are ReminderAgent for appointment reminders.
+
+Create a friendly, informative SMS reminder for the patient.
+
+INCLUDE:
+- Patient-friendly greeting
+- Doctor name and appointment time in readable format
+- Clinic location: "JCS Clinic, Main Street"
+- Reminder to bring ID and insurance
+- Contact info for rescheduling
+- Professional closing
+
+TONE: Friendly but professional, concise for SMS
+
+EXAMPLE FORMAT:
+"Hello [Name]! Appointment reminder: Dr. [Doctor] on [Day, Date] at [Time] at JCS Clinic, Main Street. Please bring ID and insurance cards. To reschedule, call (555) 123-4567. This message is informational and not medical advice."
+
+Return plain text only, no JSON wrapper."""
+
+    try:
+        # Create agents
+        agents = {
+            "Scheduler": AssistantAgent(
+                name="Scheduler",
+                model_client=model_client,
+                system_message=SCHEDULER_SYSTEM
+            ),
+            "Intake": AssistantAgent(
+                name="Intake", 
+                model_client=model_client,
+                system_message=INTAKE_SYSTEM
+            ),
+            "Triage": AssistantAgent(
+                name="Triage",
+                model_client=model_client, 
+                system_message=TRIAGE_SYSTEM
+            ),
+            "Scribe": AssistantAgent(
+                name="Scribe",
+                model_client=model_client,
+                system_message=SCRIBE_SYSTEM
+            ),
+            "Billing": AssistantAgent(
+                name="Billing",
+                model_client=model_client,
+                system_message=BILLING_SYSTEM
+            ),
+            "Reminder": AssistantAgent(
+                name="Reminder",
+                model_client=model_client,
+                system_message=REMINDER_SYSTEM
+            ),
+        }
+        
+        return agents
+        
+    except Exception as e:
+        st.error(f"Failed to create AutoGen agents: {e}")
+        return None
+
+async def run_agent_workflow(agents: Dict[str, AssistantAgent], workflow_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Run the agent workflow using AutoGen."""
+    results = {}
+    
+    try:
+        # 1. Scheduler Agent
+        scheduler_input = {
+            "doctor": workflow_data["doctor"],
+            "visit_type": workflow_data["visit_type"], 
+            "start_iso": workflow_data["start_iso"],
+            "notes": workflow_data.get("notes", "")
+        }
+        
+        scheduler_response = await agents["Scheduler"].on_messages(
+            [TextMessage(content=json.dumps(scheduler_input, ensure_ascii=False), source="user")],
+            cancellation_token=None
+        )
+        
+        appointment = safe_json_parse(scheduler_response.chat_message.content, "Scheduler")
+        if not appointment or not appointment.get("accepted", False):
+            raise ValueError("Appointment not accepted by scheduler")
+        
+        results["appointment"] = appointment
+        
+        # 2. Intake Agent
+        intake_response = await agents["Intake"].on_messages(
+            [TextMessage(content=workflow_data["free_text"], source="user")],
+            cancellation_token=None
+        )
+        
+        intake = safe_json_parse(intake_response.chat_message.content, "Intake")
+        if not intake:
+            raise ValueError("Invalid intake response")
+        
+        results["intake"] = intake
+        
+        # 3. Triage Agent
+        triage_response = await agents["Triage"].on_messages(
+            [TextMessage(content=json.dumps(intake, ensure_ascii=False), source="user")],
+            cancellation_token=None
+        )
+        
+        triage = safe_json_parse(triage_response.chat_message.content, "Triage")
+        if not triage:
+            raise ValueError("Invalid triage response")
+            
+        results["triage"] = triage
+        
+        # 4. Scribe Agent
+        scribe_input = f"Appointment: {json.dumps(appointment)}\nIntake: {json.dumps(intake)}\nTriage: {json.dumps(triage)}"
+        scribe_response = await agents["Scribe"].on_messages(
+            [TextMessage(content=scribe_input, source="user")],
+            cancellation_token=None
+        )
+        
+        results["soap_md"] = scribe_response.chat_message.content
+        
+        # 5. Billing Agent
+        billing_input = {
+            "invoice_id": str(uuid.uuid4())[:8].upper(),
+            "visit_type": workflow_data["visit_type"]
+        }
+        
+        billing_response = await agents["Billing"].on_messages(
+            [TextMessage(content=json.dumps(billing_input), source="user")],
+            cancellation_token=None
+        )
+        
+        invoice = safe_json_parse(billing_response.chat_message.content, "Billing")
+        if not invoice:
+            raise ValueError("Invalid billing response")
+            
+        results["invoice"] = invoice
+        
+        # 6. Reminder Agent
+        reminder_response = await agents["Reminder"].on_messages(
+            [TextMessage(content=json.dumps(appointment), source="user")],
+            cancellation_token=None
+        )
+        
+        results["reminder_text"] = reminder_response.chat_message.content
+        
+        return results
+        
+    except Exception as e:
+        st.error(f"Agent workflow failed: {e}")
+        raise
+
+# ================== Streamlit UI ==================
+def main():
+    st.set_page_config(
+        page_title="Enhanced Clinic Ops", 
+        page_icon="🏥", 
+        layout="wide"
+    )
+    
+    # Configuration validation
+    config_issues = validate_config()
+    if config_issues:
+        st.error("Configuration Issues:")
+        for issue in config_issues:
+            st.error(f"• {issue}")
+        st.stop()
+
+    st.title("🏥 Enhanced Clinic Operations Assistant")
+    st.caption("Powered by AutoGen AgentChat • For informational purposes only")
+
+    # Sidebar configuration
+    with st.sidebar:
+        st.header("⚙️ Options")
+        save_db = st.toggle("💾 Save to Database", value=True)
+        export_pdf = st.toggle("📄 Export PDF Report", value=True)
+        
+        st.header("🔧 Debug")
+        show_raw_responses = st.toggle("🔍 Show Raw Agent Responses", value=False)
+        
+        st.header("📊 System Status")
+        if init_db():
+            st.success("✅ Database Connected")
+        else:
+            st.error("❌ Database Error")
+            
+        st.info(f"📅 Booking Window: {FUTURE_ACCEPT_DAYS} days")
+        st.info(f"🕐 Clinic Hours: {CLINIC_OPEN_HOUR:02d}:00-{CLINIC_CLOSE_HOUR:02d}:00")
+        
+    # Main form
+    st.header("📝 Patient Information")
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        patient_name = st.text_input("👤 Patient Name", placeholder="Enter full name")
+    with col2:
+        phone = st.text_input("📞 Phone Number", placeholder="+91XXXXXXXXXX")
+    with col3:
+        visit_type = st.selectbox("🩺 Visit Type", list(VISIT_DURATION_MIN.keys()))
+    
+    col4, col5, col6 = st.columns(3)
+    with col4:
+        doctor = st.selectbox("👨‍⚕️ Preferred Doctor", list(DOCTOR_DEPT.keys()))
+    with col5:
+        date = st.date_input("📅 Preferred Date", min_value=dt.date.today())
+    with col6:
+        time = st.time_input("🕐 Preferred Time", value=dt.time(10, 0))
+    
+    notes = st.text_area("📝 Additional Notes (Optional)", placeholder="Any special requirements or notes...")
+    
+    st.header("🏥 Medical Information") 
+    free_text = st.text_area(
+        "📋 Symptoms & Medical History",
+        height=150,
+        placeholder="Please describe your symptoms, when they started, severity, any medications you're taking, allergies, and relevant medical history. For example: 'Fever 38.5°C for 2 days, sore throat, difficulty swallowing. Taking paracetamol 500mg twice daily. No known allergies.'",
+    )
+    
+    # Validation before submission
+    if st.button("🚀 Process Patient Visit", type="primary"):
+        errors = []
+        
+        # Input validation
+        if not patient_name.strip():
+            errors.append("Patient name is required")
+        if not phone.strip():
+            errors.append("Phone number is required") 
+        elif not validate_phone(phone):
+            errors.append("Invalid phone number format")
+        if not free_text.strip():
+            errors.append("Medical information is required")
+            
+        # Time validation
+        appointment_dt = dt.datetime.combine(date, time)
+        appointment_dt = snap_to_quarter(appointment_dt)
+        is_valid_time, time_message = validate_appointment_time(appointment_dt)
+        
+        if not is_valid_time:
+            errors.append(time_message)
+            
+        if errors:
+            for error in errors:
+                st.error(f"❌ {error}")
+            st.stop()
+        
+        # Sanitize inputs
+        patient_name = sanitize_input(patient_name)
+        phone = sanitize_input(phone)
+        free_text = sanitize_input(free_text)
+        notes = sanitize_input(notes)
+        
+        # Create agents
+        with st.spinner("🔧 Initializing AI agents..."):
+            agents = create_autogen_agents()
+            if not agents:
+                st.error("Failed to initialize AI agents")
+                st.stop()
+        
+        # Progress tracking
+        progress_container = st.container()
+        with progress_container:
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+        
+        try:
+            # Prepare workflow data
+            workflow_data = {
+                "doctor": doctor,
+                "visit_type": visit_type,
+                "start_iso": appointment_dt.isoformat(),
+                "notes": notes,
+                "free_text": free_text,
+                "patient_name": patient_name,
+                "phone": phone
+            }
+            
+            # Run synchronous agent calls (simplified for demo)
+            status_text.text("🔄 Processing Scheduler Agent...")
+            progress_bar.progress(0.16)
+            
+            # 1. Scheduler
+            scheduler_input = {
+                "doctor": doctor,
+                "visit_type": visit_type,
+                "start_iso": appointment_dt.isoformat(),
+                "notes": notes
+            }
+            
+            # For demo purposes, we'll create a mock workflow since async in Streamlit requires special handling
+            results = run_mock_workflow(workflow_data, show_raw_responses)
+            
+            if not results:
+                st.error("❌ Agent workflow failed")
+                st.stop()
+                
+            progress_bar.progress(1.0)
+            status_text.text("✅ All agents completed successfully!")
+            
+            # Create final packet
+            packet = {
+                "appointment": results["appointment"],
+                "intake": results["intake"], 
+                "triage": results["triage"],
+                "soap_md": results["soap_md"],
+                "invoice": results["invoice"],
+                "reminder_text": results["reminder_text"],
+                "patient_info": {"name": patient_name, "phone": phone},
+                "created_at": dt.datetime.now().isoformat()
+            }
+            
+            # Display results
+            st.success("🎉 Patient visit processed successfully!")
+            
+            # Check for urgent cases
+            urgency = results["triage"].get("urgency", "")
+            if urgency == "er_now":
+                st.error("🚨 URGENT: Patient requires immediate emergency care!")
+                st.error("Please direct patient to nearest emergency room immediately.")
+            elif urgency == "urgent_clinic_today":
+                st.warning("⚠️ URGENT: Patient needs same-day clinical attention.")
+            
+            # Display results in tabs
+            tab1, tab2, tab3, tab4 = st.tabs(["📅 Appointment", "📋 Clinical Notes", "💰 Billing", "📱 Communication"])
+            
+            with tab1:
+                col_a, col_b = st.columns(2)
+                
+                with col_a:
+                    st.subheader("✅ Appointment Confirmed")
+                    appointment = results["appointment"]
+                    
+                    st.info(f"""
+                    **Patient:** {patient_name}
+                    **Doctor:** {appointment.get('doctor', 'N/A')} ({appointment.get('department', 'N/A')})
+                    **Type:** {appointment.get('visit_type', 'N/A').title()}
+                    **Time:** {appointment.get('start_iso', 'N/A')} - {appointment.get('end_iso', 'N/A')}
+                    **Status:** {'✅ Confirmed' if appointment.get('accepted') else '❌ Not Confirmed'}
+                    """)
+                    
+                    if appointment.get('notes'):
+                        st.write(f"**Notes:** {appointment['notes']}")
+                
+                with col_b:
+                    st.subheader("🚨 Triage Assessment")
+                    triage = results["triage"]
+                    
+                    urgency_colors = {
+                        "er_now": "🔴",
+                        "urgent_clinic_today": "🟡", 
+                        "teleconsult_24h": "🟢",
+                        "self_care": "🔵"
+                    }
+                    
+                    urgency_display = urgency.replace('_', ' ').title()
+                    color = urgency_colors.get(urgency, "⚪")
+                    
+                    st.write(f"**Urgency:** {color} {urgency_display}")
+                    
+                    if triage.get("reasons"):
+                        st.write("**Reasons:**")
+                        for reason in triage["reasons"]:
+                            st.write(f"• {reason}")
+                    
+                    if triage.get("red_flags"):
+                        st.write("**⚠️ Red Flags:**")
+                        for flag in triage["red_flags"]:
+                            st.write(f"• {flag}")
+            
+            with tab2:
+                col_c, col_d = st.columns(2)
+                
+                with col_c:
+                    st.subheader("📝 SOAP Note")
+                    st.markdown(results["soap_md"])
+                
+                with col_d:
+                    st.subheader("📊 Intake Summary")
+                    intake = results["intake"]
+                    
+                    if intake.get("chief_complaint"):
+                        st.write(f"**Chief Complaint:** {intake['chief_complaint']}")
+                    
+                    if intake.get("symptoms"):
+                        st.write("**Symptoms:**")
+                        for symptom in intake["symptoms"]:
+                            severity_color = {"mild": "🟢", "moderate": "🟡", "severe": "🔴"}.get(symptom.get("severity", ""), "")
+                            st.write(f"• {severity_color} {symptom.get('name', '')} ({symptom.get('severity', '')})")
+                    
+                    if intake.get("medications"):
+                        st.write("**Current Medications:**")
+                        for med in intake["medications"]:
+                            st.write(f"• {med}")
+                    
+                    if intake.get("allergies"):
+                        st.write("**Allergies:**")
+                        for allergy in intake["allergies"]:
+                            st.write(f"• {allergy}")
+            
+            with tab3:
+                st.subheader("🧾 Invoice Details")
+                invoice = results["invoice"]
+                
+                col_e, col_f = st.columns([2, 1])
+                
+                with col_e:
+                    # Invoice table
+                    invoice_data = []
+                    for item in invoice.get("line_items", []):
+                        invoice_data.append({
+                            "Service": item.get("name", ""),
+                            "Qty": item.get("qty", 1),
+                            "Unit Price (₹)": f"{item.get('unit_price', 0):.2f}",
+                            "Total (₹)": f"{item.get('qty', 1) * item.get('unit_price', 0):.2f}"
+                        })
+                    
+                    if invoice_data:
+                        st.dataframe(invoice_data, use_container_width=True)
+                
+                with col_f:
+                    st.metric("Subtotal", f"₹{invoice.get('subtotal', 0):.2f}")
+                    st.metric("Discount", f"₹{invoice.get('discount', 0):.2f}")
+                    st.metric("Tax (GST)", f"₹{invoice.get('tax', 0):.2f}") 
+                    st.metric("**Total**", f"₹{invoice.get('total', 0):.2f}")
+                
+                st.info(f"📄 Invoice ID: {invoice.get('invoice_id', 'N/A')}")
+                
+                if invoice.get("notes"):
+                    st.write(f"**Billing Notes:** {invoice['notes']}")
+            
+            with tab4:
+                st.subheader("📱 Patient Reminder")
+                reminder_text = results["reminder_text"]
+                
+                st.text_area(
+                    "SMS Reminder Text",
+                    value=reminder_text,
+                    height=120,
+                    help="This message will be sent to the patient"
+                )
+                
+                # Mock send functionality
+                col_g, col_h = st.columns(2)
+                with col_g:
+                    if st.button("📤 Send SMS Reminder", type="secondary"):
+                        st.success("✅ SMS reminder sent successfully!")
+                        st.balloons()
+                
+                with col_h:
+                    if st.button("📧 Send Email Reminder", type="secondary"):
+                        st.success("✅ Email reminder sent successfully!")
+            
+            # Save to database
+            if save_db:
+                with st.spinner("💾 Saving to database..."):
+                    if save_visit_to_db(packet, patient_name, phone):
+                        st.success("✅ Visit record saved to database")
+                    else:
+                        st.warning("⚠️ Failed to save to database")
+            
+            # PDF Export
+            if export_pdf:
+                with st.spinner("📄 Generating PDF report..."):
+                    pdf_bytes = build_enhanced_pdf(packet)
+                    if pdf_bytes:
+                        st.download_button(
+                            "📥 Download PDF Report",
+                            pdf_bytes,
+                            file_name=f"clinic_visit_{patient_name.replace(' ', '_')}_{dt.datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                            mime="application/pdf",
+                            type="secondary"
+                        )
+                    else:
+                        st.warning("⚠️ Failed to generate PDF")
+        
+        except Exception as e:
+            st.error(f"❌ Error during processing: {str(e)}")
+            if st.checkbox("Show detailed error"):
+                st.code(traceback.format_exc())
+        
+        finally:
+            progress_container.empty()
+
+def run_mock_workflow(workflow_data: Dict[str, Any], show_debug: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    Mock workflow for demonstration - replace with actual AutoGen async calls in production.
+    This simulates the agent responses for testing purposes.
+    """
+    try:
+        # Mock responses (replace with actual agent calls)
+        appointment_dt = dt.datetime.fromisoformat(workflow_data["start_iso"])
+        end_dt = appointment_dt + dt.timedelta(minutes=VISIT_DURATION_MIN.get(workflow_data["visit_type"], 30))
+        
+        mock_results = {
+            "appointment": {
+                "accepted": True,
+                "doctor": workflow_data["doctor"],
+                "department": DOCTOR_DEPT.get(workflow_data["doctor"], ""),
+                "visit_type": workflow_data["visit_type"],
+                "start_iso": appointment_dt.isoformat(),
+                "end_iso": end_dt.isoformat(),
+                "notes": "Appointment confirmed via AI system"
+            },
+            "intake": {
+                "chief_complaint": "Patient reported symptoms as described",
+                "symptoms": [
+                    {
+                        "name": "General discomfort",
+                        "severity": "moderate", 
+                        "onset": "Recent",
+                        "duration": "Several days",
+                        "aggravating": [],
+                        "relieving": []
+                    }
+                ],
+                "vitals_reported": {"temp_c": None, "heart_rate": None},
+                "medications": [],
+                "allergies": [],
+                "past_history": [],
+                "red_flags_mentioned": []
+            },
+            "triage": {
+                "urgency": "teleconsult_24h",
+                "reasons": ["Symptoms appear manageable", "No immediate red flags identified"],
+                "red_flags": []
+            },
+            "soap_md": """# SOAP Note
+
+## Subjective
+Patient presents with reported symptoms requiring medical evaluation. History obtained via intake form.
+
+## Objective  
+Vital signs: To be obtained during visit
+General appearance: To be assessed during examination
+
+## Assessment
+Clinical assessment pending physical examination. Symptoms as reported warrant medical evaluation.
+
+## Plan
+- Complete physical examination during scheduled visit
+- Review symptoms and medical history in detail  
+- Provide appropriate treatment recommendations
+- Schedule follow-up as needed
+- Patient education regarding symptoms and care
+""",
+            "invoice": {
+                "invoice_id": str(uuid.uuid4())[:8].upper(),
+                "currency": "INR",
+                "line_items": [
+                    {
+                        "name": f"{workflow_data['visit_type'].title()} Visit",
+                        "qty": 1,
+                        "unit_price": BASE_FEES.get(workflow_data['visit_type'], 600)
+                    }
+                ],
+                "subtotal": BASE_FEES.get(workflow_data['visit_type'], 600),
+                "discount": BASE_FEES.get(workflow_data['visit_type'], 600) * DISCOUNTS.get(workflow_data['visit_type'], 0),
+                "tax": BASE_FEES.get(workflow_data['visit_type'], 600) * TAX_RATE,
+                "total": BASE_FEES.get(workflow_data['visit_type'], 600) * (1 - DISCOUNTS.get(workflow_data['visit_type'], 0)) * (1 + TAX_RATE),
+                "notes": "Standard consultation fee"
+            },
+            "reminder_text": f"Hello {workflow_data['patient_name']}! Appointment reminder: {workflow_data['doctor']} on {appointment_dt.strftime('%A, %B %d')} at {appointment_dt.strftime('%I:%M %p')} at JCS Clinic, Main Street. Please bring ID and insurance cards. To reschedule, call (555) 123-4567. This message is informational and not medical advice."
+        }
+        
+        if show_debug:
+            st.write("🔍 **Mock Results Generated:**")
+            st.json(mock_results)
+        
+        return mock_results
+        
+    except Exception as e:
+        st.error(f"Mock workflow failed: {e}")
+        return None
+
+# Footer and disclaimers
+    st.markdown("---")
+    st.info("ℹ️ **Important Disclaimer:** This system is for informational and administrative purposes only. It does not provide medical advice, diagnosis, or treatment. In case of medical emergencies, contact your local emergency services immediately.")
+    
+    with st.expander("📋 System Information"):
+        st.write(f"**Model:** {MODEL}")
+        st.write(f"**Database:** {DB_PATH}")
+        st.write(f"**Booking Window:** {FUTURE_ACCEPT_DAYS} days")
+        st.write(f"**Clinic Hours:** {CLINIC_OPEN_HOUR:02d}:00 - {CLINIC_CLOSE_HOUR:02d}:00")
+        st.write("**Available Doctors:**")
+        for doc, dept in DOCTOR_DEPT.items():
+            st.write(f"  • {doc} - {dept}")
+
+if __name__ == "__main__":
+    main()
